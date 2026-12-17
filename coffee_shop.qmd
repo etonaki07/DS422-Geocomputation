@@ -1,0 +1,294 @@
+---
+title: "GIS & Coffee: The Study Grounds"
+author: "Elora Tonaki"
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+## Libraries
+
+Install missing packages once in the R console:
+
+```{r}
+#| eval: false
+install.packages(c("tidyverse", "here", "sf", "mapview", "osmdata",
+                   "tidycensus", "tigris", "lehdr", "mapboxapi", "lubridate"))
+```
+
+```{r}
+library(tidyverse)
+library(here)
+library(sf)
+library(mapview)
+library(osmdata)
+library(tidycensus)
+library(tigris)
+library(lehdr)
+library(mapboxapi)
+library(lubridate)
+options(tigris_use_cache = TRUE)
+```
+
+Set `CENSUS_API_KEY` and `MAPBOX_PUBLIC_TOKEN` in your user-level `.Renviron` file and restart R. Do not commit credentials to GitHub.
+
+## Step 1 - Logo
+
+The Study Grounds is a café designed for college students, nearby employees and remote workers. The concept emphasizes comfortable study space, Wi-Fi and convenient coffee service.
+
+```{r}
+#| echo: false
+logo <- here("data", "coffee_logo.png")
+if (file.exists(logo)) knitr::include_graphics(logo) else cat("Add your café logo to data/coffee_logo.png.")
+```
+
+## Step 2 - Finding a location
+
+Replace the example coordinates below with the coordinates of an available retail space from [LoopNet](https://www.loopnet.com/search/restaurants/for-lease/). The example is in the University Avenue area of Honolulu and is not a verified lease listing.
+
+```{r}
+shop_name <- "The Study Grounds"
+shop_address <- "REPLACE with verified listing address"
+listing_url <- "REPLACE with listing URL"
+longitude <- -157.827
+latitude <- 21.293
+state <- "HI"
+county <- "Honolulu"
+county_fips <- "15003"
+acs_year <- 2024
+lodes_year <- 2022
+shop <- st_as_sf(tibble(name = shop_name, address = shop_address,
+                        lon = longitude, lat = latitude),
+                 coords = c("lon", "lat"), crs = 4326)
+mapview(shop, zcol = "name", layer.name = "Proposed café", col.regions = "red")
+```
+
+Record the listing's address, URL, lease price if available, and why the space is suitable. The remainder of this notebook assumes Oʻahu; changing states requires changing the geographic settings and outage FIPS code too.
+
+## Step 3 - Map the competition
+
+```{r}
+oahu_bb <- c(xmin = -158.30, ymin = 21.24, xmax = -157.63, ymax = 21.73)
+# Query separately to obtain cafes OR coffee shops.
+get_cafes <- function(key, value) {
+  opq(bbox = oahu_bb, timeout = 180) |>
+    add_osm_feature(key = key, value = value) |>
+    osmdata_sf()
+}
+cafe_raw <- get_cafes("amenity", "cafe")
+coffee_raw <- get_cafes("shop", "coffee")
+# Include mapped building footprints as representative points.
+extract_places <- function(x) {
+  parts <- list(x$osm_points, x$osm_polygons, x$osm_multipolygons)
+  parts <- Filter(function(y) !is.null(y) && nrow(y) > 0, parts)
+  bind_rows(lapply(parts, function(y) {
+    if (!"name" %in% names(y)) y$name <- NA_character_
+    y <- select(y, osm_id, name)
+    st_transform(st_point_on_surface(st_transform(y, 32604)), 4326)
+  }))
+}
+cafes <- bind_rows(extract_places(cafe_raw), extract_places(coffee_raw)) |>
+  distinct(osm_id, .keep_all = TRUE)
+cafes$distance_m <- as.numeric(st_distance(st_transform(cafes, 32604),
+                                          st_transform(shop, 32604)))
+nearby_cafes <- filter(cafes, distance_m <= 2000)
+mapview(nearby_cafes, layer.name = "Coffee competition within 2 km", col.regions = "brown") +
+  mapview(shop, layer.name = "Proposed café", col.regions = "red")
+```
+
+```{r}
+nearby_cafes |> st_drop_geometry() |> arrange(distance_m) |>
+  select(name, distance_m) |> head(10) |> knitr::kable(digits = 0)
+nrow(nearby_cafes)
+```
+
+**Interpretation:** Describe the number and proximity of competitors and how your café will differ. OSM may omit businesses or represent one business more than once; coffee retailers are not necessarily sit-down cafés.
+
+## Step 4.1 - Resident customer demographics
+
+```{r}
+vars <- c(total_pop = "B01001_001", med_hh_income = "B19013_001",
+          commuters = "B08301_001", transit = "B08301_010",
+          walk = "B08301_019", wfh = "B08301_021",
+          school_pop = "B14001_001", college_ug = "B14001_008",
+          college_grad = "B14001_009",
+          m18_19 = "B01001_007", m20 = "B01001_008", m21 = "B01001_009",
+          m22_24 = "B01001_010", m25_29 = "B01001_011", m30_34 = "B01001_012",
+          f18_19 = "B01001_031", f20 = "B01001_032", f21 = "B01001_033",
+          f22_24 = "B01001_034", f25_29 = "B01001_035", f30_34 = "B01001_036")
+residents <- get_acs(geography = "tract", variables = vars, state = state,
+                     county = county, year = acs_year, survey = "acs5",
+                     geometry = TRUE, output = "wide") |> st_transform(4326)
+pct <- function(n, d) ifelse(d > 0, 100 * n / d, NA_real_)
+residents <- residents |>
+  mutate(age18_34 = m18_19E + m20E + m21E + m22_24E + m25_29E + m30_34E +
+                    f18_19E + f20E + f21E + f22_24E + f25_29E + f30_34E,
+         young_pct = pct(age18_34, total_popE),
+         college_pct = pct(college_ugE + college_gradE, school_popE),
+         wfh_pct = pct(wfhE, commutersE),
+         walk_pct = pct(walkE, commutersE),
+         transit_pct = pct(transitE, commutersE))
+shop_tract <- residents[lengths(st_intersects(residents, shop)) > 0, ]
+shop_tract |> st_drop_geometry() |>
+  select(GEOID, total_popE, med_hh_incomeE, young_pct, college_pct, wfh_pct,
+         walk_pct, transit_pct) |> knitr::kable(digits = 1)
+```
+
+```{r}
+mapview(residents, zcol = "med_hh_incomeE", layer.name = "Median household income ($)") + mapview(shop, col.regions = "red")
+mapview(residents, zcol = "young_pct", layer.name = "Residents aged 18–34 (%)") + mapview(shop, col.regions = "red")
+mapview(residents, zcol = "college_pct", layer.name = "College enrollment (% age 3+)") + mapview(shop, col.regions = "red")
+mapview(residents, zcol = "wfh_pct", layer.name = "Workers working from home (%)") + mapview(shop, col.regions = "red")
+```
+
+**Interpretation:** Compare the shop tract with surrounding tracts. ACS estimates have sampling uncertainty; these percentages do not measure actual café demand.
+
+## Step 4.2 - Working customer demographics
+
+LODES Workplace Area Characteristics (WAC), primary jobs (JT01), all workers (S000). The 2022 data use 2020 census blocks. The file is downloaded automatically if not already present.
+
+```{r}
+dir.create(here("data"), showWarnings = FALSE)
+wac_path <- here("data", sprintf("hi_wac_S000_JT01_%s.csv.gz", lodes_year))
+if (!file.exists(wac_path)) {
+  download.file(sprintf("https://lehd.ces.census.gov/data/lodes/LODES8/hi/wac/hi_wac_S000_JT01_%s.csv.gz", lodes_year),
+                wac_path, mode = "wb")
+}
+wac <- read_csv(wac_path, col_types = cols(w_geocode = col_character()))
+# First 11 digits of a 15-digit block GEOID identify its tract.
+workforce <- wac |>
+  mutate(GEOID = substr(w_geocode, 1, 11)) |>
+  filter(substr(GEOID, 1, 5) == county_fips) |>
+  group_by(GEOID) |>
+  summarise(jobs = sum(C000), young_jobs = sum(CA01),
+            education_jobs = sum(CNS15), food_jobs = sum(CNS18),
+            high_earnings_jobs = sum(CE03), .groups = "drop")
+work_map <- residents |> select(GEOID) |> left_join(workforce, by = "GEOID") |>
+  mutate(job_density = jobs / (as.numeric(st_area(st_transform(geometry, 32604))) / 1e6),
+         young_worker_pct = pct(young_jobs, jobs))
+mapview(work_map, zcol = "job_density", layer.name = "Primary jobs per km²") + mapview(shop, col.regions = "red")
+mapview(work_map, zcol = "young_worker_pct", layer.name = "Jobs held by workers aged 29 or younger (%)") + mapview(shop, col.regions = "red")
+work_map[lengths(st_intersects(work_map, shop)) > 0, ] |>
+  st_drop_geometry() |> knitr::kable(digits = 1)
+```
+
+This uses the official LODES file directly for reproducibility. If the instructor requires `lehdr` specifically, the equivalent import can be attempted using the package (check your installed version's help):
+
+```{r}
+#| eval: false
+?lehdr::grab_lodes
+# Replace the read_csv import above with this if supported:
+# wac <- grab_lodes(state = "hi", year = 2022, lodes_type = "wac",
+#                   job_type = "JT01", segment = "S000", agg_geo = "block")
+```
+
+**Interpretation:** Discuss nearby employment and potential daytime customers. Jobs are not counts of unique visitors, and the density uses total tract polygon area.
+
+## Step 5 - What's nearby?
+
+```{r}
+token <- Sys.getenv("MAPBOX_PUBLIC_TOKEN")
+if (nzchar(token)) {
+  drive <- mb_isochrone(location = c(longitude, latitude), profile = "driving-traffic",
+                        time = 5, access_token = token) |> st_transform(4326)
+  walk <- mb_isochrone(location = c(longitude, latitude), profile = "walking",
+                       time = 10, access_token = token) |> st_transform(4326)
+  mapview(drive, col.regions = "#2c7fb8", alpha.regions = 0.25, layer.name = "5-minute drive") +
+    mapview(walk, col.regions = "#41ab5d", alpha.regions = 0.35, layer.name = "10-minute walk") +
+    mapview(nearby_cafes, col.regions = "brown", layer.name = "Nearby cafés") +
+    mapview(shop, col.regions = "red", layer.name = "Proposed café")
+} else cat("Set MAPBOX_PUBLIC_TOKEN to run this section.")
+```
+
+```{r}
+if (exists("drive") && exists("walk")) {
+  tibble(zone = c("5-minute drive", "10-minute walk"),
+         competitors = c(sum(lengths(st_intersects(cafes, drive)) > 0),
+                         sum(lengths(st_intersects(cafes, walk)) > 0))) |> knitr::kable()
+}
+```
+
+```{r}
+# Nearby destinations from OpenStreetMap
+poi_raw <- opq(bbox = oahu_bb, timeout = 180) |>
+  add_osm_feature(key = "amenity", value = c("university", "college", "library", "school", "hospital")) |>
+  osmdata_sf()
+poi <- extract_places(poi_raw)
+if (exists("drive") && exists("walk")) {
+  poi$in_drive <- lengths(st_intersects(poi, drive)) > 0
+  poi$in_walk <- lengths(st_intersects(poi, walk)) > 0
+  destinations <- filter(poi, in_drive | in_walk)
+  destinations |> st_drop_geometry() |> select(name, in_drive, in_walk) |> knitr::kable()
+  mapview(drive, col.regions = "#2c7fb8", alpha.regions = 0.25) +
+    mapview(walk, col.regions = "#41ab5d", alpha.regions = 0.35) +
+    mapview(destinations, layer.name = "Nearby destinations") + mapview(shop, col.regions = "red")
+}
+```
+
+**Interpretation:** Describe destinations and competition accessible within each zone. The traffic-aware profile is not a verified morning rush-hour scenario; use a supported departure-time request if specifically comparing morning traffic.
+
+## Step 6 - Do you need a generator?
+
+Download the 2025 EAGLE-I county outage observations from [OSTI](https://www.osti.gov/biblio/3012826), extract the CSV and save it as `data/power_outages_2025.csv`. Inspect the actual column names and timestamp timezone before running. The code assumes the common EAGLE-I fields `fips_code`, `run_start_time`, and `customers_out`.
+
+```{r}
+outage_path <- here("data", "power_outages_2025.csv")
+if (file.exists(outage_path)) {
+  outages_raw <- read_csv(outage_path, show_col_types = FALSE)
+  print(names(outages_raw))
+  outages <- outages_raw |>
+    mutate(fips_code = str_pad(as.character(fips_code), 5, pad = "0"),
+           timestamp = ymd_hms(run_start_time, tz = "UTC", truncated = 2)) |>
+    filter(fips_code == county_fips, year(timestamp) == 2025) |>
+    group_by(timestamp) |>
+    summarise(customers_out = if (all(is.na(customers_out))) NA_real_ else max(customers_out, na.rm = TRUE), .groups = "drop") |>
+    arrange(timestamp)
+  print(ggplot(outages, aes(timestamp, customers_out)) + geom_line(color = "steelblue") +
+          labs(title = "Honolulu County power outages in 2025", x = "Date (UTC)", y = "Customers without power") + theme_minimal())
+  # Count observed transitions from zero to positive at consecutive 15-minute observations.
+  # This is a county-wide episode proxy, not the number of individual utility incidents.
+  outages <- outages |> mutate(gap_minutes = as.numeric(difftime(timestamp, lag(timestamp), units = "mins")),
+                               episode_start = customers_out > 0 & lag(customers_out) == 0 & gap_minutes == 15)
+  print(tibble(observed_episode_starts = sum(outages$episode_start, na.rm = TRUE),
+               positive_observations = sum(outages$customers_out > 0, na.rm = TRUE),
+               days_with_reported_outages = n_distinct(as.Date(outages$timestamp[outages$customers_out > 0 & !is.na(outages$customers_out)]))))
+} else cat("Add data/power_outages_2025.csv to run this section.")
+```
+
+**Interpretation:** Discuss frequency, magnitude and duration where supported. Missing observations are not zero outages. Verify the sampling interval; the episode count excludes unknown starts and can undercount overlapping outages. County-level outages do not establish reliability at the specific property.
+
+## Bonus - Solar detection
+
+Optional: install and configure [geosam](https://walker-data.com/geosam/) following its documentation, including model weights and imagery access. This is intentionally not evaluated until the model environment is configured.
+
+```{r}
+#| eval: false
+# install.packages("geosam") # if available for your R environment
+library(geosam)
+?sam_detect
+# Obtain high-resolution georeferenced aerial imagery for the shop and nearby buildings.
+# Follow the installed version's sam_detect documentation to supply imagery and
+# a rooftop solar prompt/model as supported. Inspect predictions visually.
+```
+
+Solar panels alone do not guarantee backup power; batteries and islanding capability may be needed.
+
+## Step 7 - Conclusion
+
+Replace this outline with 7–12 sentences after running the analysis. Address the verified property, competition counts, resident age and income, college enrollment, workplace density, walking and driving access, outage results, and limitations. End with whether the spatial evidence supports further investment investigation. Do not claim profitability based solely on these maps.
+
+## Data sources
+
+- [LoopNet](https://www.loopnet.com/)
+- [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
+- [American Community Survey](https://www.census.gov/programs-surveys/acs)
+- [LODES](https://lehd.ces.census.gov/data/)
+- [Mapbox Isochrone API](https://docs.mapbox.com/api/navigation/isochrone/)
+- [EAGLE-I](https://www.osti.gov/biblio/3012826)
+- [geosam](https://walker-data.com/geosam/)
